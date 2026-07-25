@@ -1,0 +1,45 @@
+# ——— Build artifacts ———
+build/
+build-cross/
+output/
+sources/
+toolchain/
+logs/
+
+# ——— Cross-compile toolchain (too large to commit) ———
+/opt/utm-linux/
+
+# ——— Package cache ———
+*.utm.tar.gz
+*.utm.tar.gz.sig
+
+# ——— Image files ———
+*.img
+*.img.gz
+*.qcow2
+
+# ——— Temp / runtime ———
+*.tmp
+*.log
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ——— Kernel sources (too large) ———
+/tmp/
+/var/tmp/
+
+# ——— Loopback mounts ———
+/mnt/
+
+# ——— Editor ———
+.vscode/
+.idea/
+*.sublime-*
+
+# ——— Secrets (if any) ———
+*.key
+*.pem
+.env

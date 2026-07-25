@@ -1,0 +1,568 @@
+#!/usr/bin/env bash
+# =============================================================================
+# PKGMAKE — UTM Linux Package Manager
+# A ports-inspired source package manager using .utm.tar.gz format
+# =============================================================================
+
+set -euo pipefail
+
+PKG_DB="/var/lib/utmpkg/db"
+PKG_CACHE="/var/cache/utmpkg"
+PKG_TMP="/var/tmp/utmpkg"
+PKG_LOG="/var/log/utmpkg"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+log() { echo -e "${BLUE}[PKGMAKE]${NC} $*"; }
+info() { echo -e "${GREEN}[INFO]${NC} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+# -----------------------------------------------------------------------------
+# Usage
+# -----------------------------------------------------------------------------
+usage() {
+    cat <<EOF
+UTM Linux Package Manager — pkgmake v1.0
+
+Usage: pkgmake <command> [options]
+
+Commands:
+  install <pkg.utm.tar.gz>   Install a package from .utm.tar.gz file
+  remove  <pkgname>          Remove an installed package
+  list                        List installed packages
+  search  <query>            Search packages in database
+  info    <pkgname>          Show package information
+  depends <pkgname>          Show dependency tree
+  update                      Refresh package database (stub for repo sync)
+  verify                      Verify integrity of installed packages
+  clean                       Clean package cache
+
+Examples:
+  pkgmake install wget-1.24.0-1.utm.tar.gz
+  pkgmake remove wget
+  pkgmake search python
+  pkgmake list
+
+EOF
+}
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+need_root() {
+    if [[ $EUID -ne 0 ]]; then
+        error "This operation requires root privileges."
+        exit 1
+    fi
+}
+
+init_db() {
+    mkdir -p "$PKG_DB" "$PKG_CACHE" "$PKG_TMP" "$PKG_LOG"
+}
+
+parse_pkg_meta() {
+    local pkgfile="$1"
+    # Package name format: name-version-revision.utm.tar.gz
+    local basename=$(basename "$pkgfile" .utm.tar.gz)
+    local name version revision
+    
+    # Parse: name-version-revision
+    revision="${basename##*-}"
+    local rest="${basename%-${revision}}"
+    version="${rest##*-}"
+    name="${rest%-${version}}"
+    
+    echo "$name|$version|$revision"
+}
+
+pkg_installed() {
+    [[ -d "$PKG_DB/$1" ]]
+}
+
+# -----------------------------------------------------------------------------
+# Command: install
+# -----------------------------------------------------------------------------
+cmd_install() {
+    need_root
+    init_db
+
+    if [[ $# -eq 0 ]]; then
+        error "No package specified."
+        echo "Usage: pkgmake install <pkg.utm.tar.gz>"
+        exit 1
+    fi
+
+    local pkgfile="$1"
+    if [[ ! -f "$pkgfile" ]]; then
+        error "Package file not found: $pkgfile"
+        exit 1
+    fi
+
+    log "Installing: $(basename "$pkgfile")"
+
+    # Parse metadata
+    local meta=$(parse_pkg_meta "$pkgfile")
+    local name="${meta%%|*}"
+    local rest="${meta#*|}"
+    local version="${rest%%|*}"
+    local revision="${rest##*|}"
+
+    # Check if already installed (allow reinstall with --force)
+    if pkg_installed "$name"; then
+        local installed_ver=$(cat "$PKG_DB/$name/METADATA" 2>/dev/null | cut -d'|' -f2)
+        if [[ "$installed_ver" == "$version" ]]; then
+            warn "Package $name-$version is already installed. Use 'pkgmake remove $name' first."
+            exit 0
+        fi
+        warn "Package $name already installed (version: $installed_ver), upgrading..."
+        cmd_remove "$name" || true
+    fi
+
+    # Extract package
+    local workdir="$PKG_TMP/pkgmake-$name-$$"
+    mkdir -p "$workdir"
+    
+    log "Extracting package..."
+    if ! tar -xzf "$pkgfile" -C "$workdir" 2>/dev/null; then
+        error "Failed to extract package."
+        rm -rf "$workdir"
+        exit 1
+    fi
+
+    # Find the extracted content root
+    local content_dir="$workdir"
+    if [[ $(ls -1 "$workdir" | wc -l) -eq 1 ]] && [[ -d "$workdir"/* ]]; then
+        content_dir="$workdir"/*
+    fi
+
+    # Read METADATA from package
+    local pkg_desc="No description"
+    if [[ -f "$content_dir/METADATA" ]]; then
+        cp "$content_dir/METADATA" "$workdir/METADATA"
+        pkg_desc=$(grep "^description=" "$content_dir/METADATA" 2>/dev/null | cut -d= -f2- || echo "No description")
+    fi
+
+    # Create package database entry
+    mkdir -p "$PKG_DB/$name"
+    echo "name=$name"    > "$PKG_DB/$name/METADATA"
+    echo "version=$version" >> "$PKG_DB/$name/METADATA"
+    echo "revision=$revision" >> "$PKG_DB/$name/METADATA"
+    echo "description=$pkg_desc" >> "$PKG_DB/$name/METADATA"
+    echo "installed=$(date -Iseconds)" >> "$PKG_DB/$name/METADATA"
+    echo "$pkgfile" > "$PKG_DB/$name/SOURCE"
+
+    # Install files
+    log "Installing files..."
+    if [[ -d "$content_dir/data" ]]; then
+        # Standard layout: data/ contains the actual files
+        cd "$content_dir/data"
+        # Record all files before installation
+        find . -type f -o -type l | sed 's|^\./||' > "$PKG_DB/$name/FILES"
+        # Install
+        tar -cf - . | tar -xf - -C /
+    else
+        # Legacy: install everything except control files
+        find "$content_dir" -type f -o -type l | while read f; do
+            case "$f" in
+                */METADATA|*/INSTALL|*/REMOVE|*/FILES|*/DEPS) continue ;;
+                *)
+                    local dest="${f#$content_dir}"
+                    mkdir -p "$(dirname "$dest")"
+                    cp "$f" "$dest"
+                    echo "$dest" >> "$PKG_DB/$name/FILES"
+                ;;
+            esac
+        done
+    fi
+
+    # Run post-install script
+    if [[ -x "$content_dir/INSTALL" ]]; then
+        log "Running post-install script..."
+        cp "$content_dir/INSTALL" "$PKG_TMP/INSTALL-$name"
+        chmod +x "$PKG_TMP/INSTALL-$name"
+        env -i PATH="$PATH" HOME=/root PKG_PREFIX=/usr bash "$PKG_TMP/INSTALL-$name" || true
+        rm -f "$PKG_TMP/INSTALL-$name"
+    fi
+
+    # Cleanup
+    cd /
+    rm -rf "$workdir"
+
+    info "✓ $name-$version-$revision installed successfully."
+}
+
+# -----------------------------------------------------------------------------
+# Command: remove
+# -----------------------------------------------------------------------------
+cmd_remove() {
+    need_root
+
+    if [[ $# -eq 0 ]]; then
+        error "No package specified."
+        echo "Usage: pkgmake remove <pkgname>"
+        exit 1
+    fi
+
+    local name="$1"
+
+    if ! pkg_installed "$name"; then
+        error "Package '$name' is not installed."
+        exit 1
+    fi
+
+    log "Removing package: $name"
+
+    # Read FILES list
+    local files_list="$PKG_DB/$name/FILES"
+    if [[ -f "$files_list" ]]; then
+        # Remove files in reverse order (dirs after their contents)
+        tac "$files_list" | while read -r f; do
+            if [[ -L "/$f" ]]; then
+                rm -f "/$f"
+            elif [[ -f "/$f" ]]; then
+                rm -f "/$f"
+            fi
+        done
+    fi
+
+    # Run pre-removal script
+    local remove_script="$PKG_DB/$name/REMOVE"
+    if [[ -x "$remove_script" ]]; then
+        log "Running pre-removal script..."
+        env -i PATH="$PATH" HOME=/root bash "$remove_script" || true
+    fi
+
+    # Remove empty directories
+    if [[ -f "$files_list" ]]; then
+        tac "$files_list" | while read -r f; do
+            local dir=$(dirname "/$f")
+            rmdir "$dir" 2>/dev/null || true
+        done
+    fi
+
+    # Remove package database entry
+    rm -rf "$PKG_DB/$name"
+
+    info "✓ $name removed successfully."
+}
+
+# -----------------------------------------------------------------------------
+# Command: list
+# -----------------------------------------------------------------------------
+cmd_list() {
+    init_db
+
+    if [[ ! -d "$PKG_DB" ]] || [[ -z "$(ls -A "$PKG_DB" 2>/dev/null)" ]]; then
+        echo "No packages installed."
+        return
+    fi
+
+    printf "%-30s %-15s %-8s %s\n" "PACKAGE" "VERSION" "REV" "DESCRIPTION"
+    printf "%s\n" "$(printf '%.s─' {1..70})"
+
+    for pkg_dir in "$PKG_DB"/*; do
+        [[ -d "$pkg_dir" ]] || continue
+        local name=$(basename "$pkg_dir")
+        local meta="$pkg_dir/METADATA"
+        
+        local version=$(grep "^version=" "$meta" 2>/dev/null | cut -d= -f2 || echo "?")
+        local revision=$(grep "^revision=" "$meta" 2>/dev/null | cut -d= -f2 || echo "?")
+        local desc=$(grep "^description=" "$meta" 2>/dev/null | cut -d= -f2- || echo "")
+
+        printf "%-30s %-15s %-8s %s\n" "$name" "$version" "r$revision" "${desc:0:40}"
+    done
+}
+
+# -----------------------------------------------------------------------------
+# Command: search
+# -----------------------------------------------------------------------------
+cmd_search() {
+    init_db
+
+    if [[ $# -eq 0 ]]; then
+        error "No search query specified."
+        exit 1
+    fi
+
+    local query="$1"
+    local found=0
+
+    echo "Searching for: $query"
+    echo
+
+    if [[ -d "$PKG_DB" ]]; then
+        for pkg_dir in "$PKG_DB"/*; do
+            [[ -d "$pkg_dir" ]] || continue
+            local name=$(basename "$pkg_dir")
+            local meta="$pkg_dir/METADATA"
+            
+            local desc=$(grep "^description=" "$meta" 2>/dev/null | cut -d= -f2- || echo "")
+            
+            if [[ "$name" =~ $query ]] || [[ "${desc,,}" =~ ${query,,} ]]; then
+                local version=$(grep "^version=" "$meta" 2>/dev/null | cut -d= -f2 || echo "?")
+                local revision=$(grep "^revision=" "$meta" 2>/dev/null | cut -d= -f2 || echo "?")
+                echo "📦 $name $version-$revision"
+                echo "   $desc"
+                echo
+                found=1
+            fi
+        done
+    fi
+
+    if [[ $found -eq 0 ]]; then
+        warn "No packages found matching '$query'."
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Command: info
+# -----------------------------------------------------------------------------
+cmd_info() {
+    init_db
+
+    if [[ $# -eq 0 ]]; then
+        error "No package specified."
+        exit 1
+    fi
+
+    local name="$1"
+
+    if ! pkg_installed "$name"; then
+        error "Package '$name' is not installed."
+        exit 1
+    fi
+
+    local meta="$PKG_DB/$name/METADATA"
+    
+    echo "╔══════════════════════════════════════════════╗"
+    printf "║ %-47s ║\n" "Package: $name"
+    printf "║ %-47s ║\n" "Version: $(grep "^version=" "$meta" | cut -d= -f2)"
+    printf "║ %-47s ║\n" "Revision: $(grep "^revision=" "$meta" | cut -d= -f2)"
+    printf "║ %-47s ║\n" "Installed: $(grep "^installed=" "$meta" | cut -d= -f2)"
+    echo "╠══════════════════════════════════════════════╣"
+    printf "║ %-47s ║\n" "Description:"
+    local desc=$(grep "^description=" "$meta" | cut -d= -f2-)
+    # Wrap description
+    while [[ ${#desc} -gt 45 ]]; do
+        printf "║ %-47s ║\n" "${desc:0:45}"
+        desc="${desc:45}"
+    done
+    printf "║ %-47s ║\n" "$desc"
+    echo "╚══════════════════════════════════════════════╝"
+    
+    local files_count=$(wc -l < "$PKG_DB/$name/FILES" 2>/dev/null || echo 0)
+    echo "Files: $files_count"
+}
+
+# -----------------------------------------------------------------------------
+# Command: depends
+# -----------------------------------------------------------------------------
+cmd_depends() {
+    init_db
+
+    if [[ $# -eq 0 ]]; then
+        error "No package specified."
+        exit 1
+    fi
+
+    show_deps() {
+        local name="$1"
+        local indent="${2:-}"
+        
+        if ! pkg_installed "$name"; then
+            echo "${indent}✗ $name (not installed)"
+            return
+        fi
+        
+        local deps=$(grep "^depends=" "$PKG_DB/$name/METADATA" 2>/dev/null | cut -d= -f2 || echo "")
+        echo "${indent}✓ $name"
+        
+        if [[ -n "$deps" ]]; then
+            IFS=' ' read -ra DEPS <<< "$deps"
+            for dep in "${DEPS[@]}"; do
+                show_deps "$dep" "  $indent"
+            done
+        fi
+    }
+
+    show_deps "$1" ""
+}
+
+# -----------------------------------------------------------------------------
+# Command: verify
+# -----------------------------------------------------------------------------
+cmd_verify() {
+    need_root
+    init_db
+
+    local ok=0
+    local fail=0
+
+    log "Verifying installed packages..."
+
+    for pkg_dir in "$PKG_DB"/*; do
+        [[ -d "$pkg_dir" ]] || continue
+        local name=$(basename "$pkg_dir")
+        local files_list="$pkg_dir/FILES"
+
+        if [[ ! -f "$files_list" ]]; then
+            warn "Package $name: FILES list missing, skipping."
+            continue
+        fi
+
+        while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            if [[ -e "/$f" ]]; then
+                ((ok++))
+            else
+                error "Package $name: missing file /$f"
+                ((fail++))
+            fi
+        done < "$files_list"
+    done
+
+    info "Verification complete: $ok OK, $fail missing."
+}
+
+# -----------------------------------------------------------------------------
+# Command: clean
+# -----------------------------------------------------------------------------
+cmd_clean() {
+    need_root
+    init_db
+
+    local cache_size=$(du -sh "$PKG_CACHE" 2>/dev/null | cut -f1 || echo "0K")
+    log "Cleaning package cache (size: $cache_size)..."
+    
+    rm -rf "$PKG_CACHE"/*
+    rm -rf "$PKG_TMP"/*
+    
+    info "Cache cleaned."
+}
+
+# -----------------------------------------------------------------------------
+# Build tool — pkgmake build
+# -----------------------------------------------------------------------------
+cmd_build() {
+    # Build a package from source using Pkgfile
+    if [[ $# -eq 0 ]]; then
+        error "No package directory specified."
+        echo "Usage: pkgmake build <pkgdir>"
+        exit 1
+    fi
+
+    local pkgdir="$1"
+    local pkgfile="$pkgdir/Pkgfile"
+
+    if [[ ! -f "$pkgfile" ]]; then
+        error "No Pkgfile found in $pkgdir"
+        exit 1
+    fi
+
+    # Source Pkgfile
+    source "$pkgfile"
+
+    log "Building $name-$version (revision $revision)"
+    log "Description: $description"
+    
+    if [[ -n "${depends:-}" ]]; then
+        info "Dependencies: $depends"
+    fi
+
+    # Fetch source
+    if [[ -n "${source:-}" ]]; then
+        log "Fetching source..."
+        mkdir -p src
+        for url in $source; do
+            local fname=$(basename "$url")
+            if [[ ! -f "src/$fname" ]]; then
+                wget -O "src/$fname" "$url" || curl -o "src/$fname" "$url"
+            fi
+        done
+    fi
+
+    # Extract
+    log "Extracting source..."
+    for url in $source; do
+        local fname=$(basename "$url")
+        case "$fname" in
+            *.tar.gz|*.tgz)  tar -xzf "src/$fname" ;;
+            *.tar.xz|*.txz)  tar -xJf "src/$fname" ;;
+            *.tar.bz2|*.tbz2) tar -xjf "src/$fname" ;;
+            *.tar.zst|*.tzst) tar -I zstd -xf "src/$fname" ;;
+            *.zip) unzip -q "src/$fname" ;;
+        esac
+    done
+
+    # Build
+    if declare -f build >/dev/null; then
+        log "Running build() function..."
+        export PKGDEST="${PKGDEST:-pkgdest}"
+        mkdir -p "$PKGDEST"
+        cd "$srcdir"
+        build
+        cd ..
+    fi
+
+    # Package
+    log "Creating package..."
+    mkdir -p "$PKGDEST"
+    cd "$PKGDEST"
+    mkdir -p "$name"
+    echo "name=$name"    > "$name/METADATA"
+    echo "version=$version" >> "$name/METADATA"
+    echo "revision=$revision" >> "$name/METADATA"
+    echo "description=$description" >> "$name/METADATA"
+    [[ -n "${depends:-}" ]] && echo "depends=$depends" >> "$name/METADATA"
+    
+    # Include install/remove scripts if they exist
+    [[ -f "$pkgdir/INSTALL" ]] && cp "$pkgdir/INSTALL" "$name/"
+    [[ -f "$pkgdir/REMOVE" ]]  && cp "$pkgdir/REMOVE" "$name/"
+    
+    # Copy files from DESTDIR
+    if [[ -d "$PKGDEST/data" ]]; then
+        cp -a "$PKGDEST/data" "$name/"
+    fi
+    
+    # Create package tarball
+    tar -czf "$name-$version-$revision.utm.tar.gz" "$name"
+    mv "$name-$version-$revision.utm.tar.gz" ../
+    
+    info "Package created: $name-$version-$revision.utm.tar.gz"
+}
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 0
+    fi
+
+    local command="$1"
+    shift
+
+    case "$command" in
+        install|i)      cmd_install "$@" ;;
+        remove|r|rm)    cmd_remove "$@" ;;
+        list|l|ls)      cmd_list "$@" ;;
+        search|s)       cmd_search "$@" ;;
+        info)           cmd_info "$@" ;;
+        depends|d)      cmd_depends "$@" ;;
+        update)         cmd_update "$@" ;;
+        verify|v)       cmd_verify "$@" ;;
+        clean|c)        cmd_clean "$@" ;;
+        build|b)        cmd_build "$@" ;;
+        help|-h|--help) usage ;;
+        *)              error "Unknown command: $command"; usage; exit 1 ;;
+    esac
+}
+
+main "$@"

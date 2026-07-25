@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Pkgfile — tar (GNU tar 1.35)
+# =============================================================================
+name=tar
+version=1.35
+revision=1
+description="GNU tape archive — standard package for archiving"
+depends="glibc bash xz zlib"
+source="
+    https://ftp.gnu.org/gnu/tar/tar-$version.tar.xz
+    https://ftp.gnu.org/gnu/tar/tar-$version.tar.xz.sig
+"
+
+# Verify signature (optional, requires gpg keys)
+# gpg --verify tar-$version.tar.xz.sig tar-$version.tar.xz || true
+
+build() {
+    # xz for compression support, zlib for gz support
+    ./configure --prefix=/usr \
+        --enable-backup-scripts \
+        --enable-changeowner \
+        --enable-xattr \
+        --with-gzip-binary=/usr/bin/gzip \
+        --with-xz-binary=/usr/bin/xz
+
+    make -j"$(nproc)"
+    make DESTDIR="$PKGDEST" install
+
+    # Install default excludes file
+    mkdir -p "$PKGDEST/usr/share/tar"
+    cp doc/default.exclude "$PKGDEST/usr/share/tar/"
+
+    # Remove unnecessary files
+    rm -f "$PKGDEST/usr/share/info/dir"
+}

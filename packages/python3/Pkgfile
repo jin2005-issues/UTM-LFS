@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Pkgfile — python3 (Python 3.12)
+# =============================================================================
+name=python3
+version=3.12.4
+revision=1
+description="High-level interpreted language — Python 3.12 standard interpreter"
+depends="glibc zlib libexpat bzip2 liblzma libsqlite3 libssl"
+makedepends="gcc make libexpat1-dev libsqlite3-dev liblzma-dev zlib1g-dev libbz2-dev libssl-dev tcl-dev tk-dev"
+source="
+    https://www.python.org/ftp/python/$version/Python-$version.tgz
+    https://www.python.org/ftp/python/$version/Python-$version.tgz.asc
+"
+
+# GPG key: https://www.python.org/static/files/keys/peps@peps.python.org.asc
+# gpg --verify Python-$version.tgz.asc Python-$version.tgz
+
+build() {
+    # Build in a separate directory (Python build system requirement)
+    mkdir -p build
+    cd build
+
+    ../configure --prefix=/usr \
+        --enable-shared \
+        --enable-optimizations \
+        --with-ensurepip=install \
+        --with-system-expat \
+        --with-system-ffi \
+        --enable-loadable-sqlite-extensions \
+        --disable-test-modules
+
+    make -j"$(nproc)"
+    make DESTDIR="$PKGDEST" install
+
+    # Create python symlink
+    ln -sf python3 "$PKGDEST/usr/bin/python"
+
+    # Fix libpython symlinks
+    local libdir=$(ls "$PKGDEST/usr/lib" | grep python | head -1)
+    if [[ -n "$libdir" ]]; then
+        ln -sf "/usr/lib/$libdir" "$PKGDEST/usr/lib/libpython3.so"
+    fi
+
+    # Strip
+    find "$PKGDEST" -name "*.pyc" -delete 2>/dev/null || true
+
+    # Remove test directory
+    rm -rf "$PKGDEST/usr/lib/python3.12/test" 2>/dev/null || true
+    rm -rf "$PKGDEST/usr/lib/python3.12/idlelib" 2>/dev/null || true
+}
